@@ -1,12 +1,14 @@
 import { describe, expect, test } from "vitest";
 import { createDefaultManifest } from "../src/gitboard/manifest.js";
 
-test("registers exactly three separate local Digital Home roots under Agent15", () => {
+test("registers exactly five separate local Digital Home roots under Agent15", () => {
   const targets = createDefaultManifest("/Users/tristanzh/agent").targets.filter((target) => target.ownerId === "agent15");
   expect(targets.map(({ id, label, path, remote, visibility }) => ({ id, label, path, remote, visibility }))).toEqual([
     { id: "homeview-bj", label: "共用代码 · HomeView", path: "/Users/tristanzh/agent/HomeView", remote: "", visibility: "local" },
     { id: "homeview-bj-data", label: "北京资料 · HomeViewBJ", path: "/Users/tristanzh/agent/AgentAssetVault/00_Inbox/HomeViewBJ", remote: "", visibility: "local" },
     { id: "homeview-sh-data", label: "上海资料 · HomeViewSH", path: "/Users/tristanzh/agent/AgentAssetVault/00_Inbox/HomeViewSH", remote: "", visibility: "local" },
+    { id: "homeview-nn-data", label: "南宁资料 · HomeViewNN", path: "/Users/tristanzh/agent/AgentAssetVault/00_Inbox/HomeViewNN", remote: "", visibility: "local" },
+    { id: "homeview-intent1-data", label: "意向1号资料 · HomeViewIntent1", path: "/Users/tristanzh/agent/AgentAssetVault/00_Inbox/HomeViewIntent1", remote: "", visibility: "local" },
   ]);
 });
 

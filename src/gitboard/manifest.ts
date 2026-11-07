@@ -225,6 +225,30 @@ export function createDefaultManifest(root: string): RepoManifest {
         required: true
       },
       {
+        id: "homeview-nn-data",
+        agent: "Agent15",
+        ownerId: "agent15",
+        kind: "business",
+        lifecycle: "active",
+        label: "南宁资料 · HomeViewNN",
+        path: `${base}/AgentAssetVault/00_Inbox/HomeViewNN`,
+        remote: "",
+        visibility: "local",
+        required: true
+      },
+      {
+        id: "homeview-intent1-data",
+        agent: "Agent15",
+        ownerId: "agent15",
+        kind: "business",
+        lifecycle: "active",
+        label: "意向1号资料 · HomeViewIntent1",
+        path: `${base}/AgentAssetVault/00_Inbox/HomeViewIntent1`,
+        remote: "",
+        visibility: "local",
+        required: true
+      },
+      {
         id: "web-platform",
         agent: null,
         ownerId: "agent00",

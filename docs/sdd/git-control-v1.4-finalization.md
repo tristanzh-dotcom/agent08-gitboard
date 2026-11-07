@@ -67,6 +67,28 @@ continues to bind one canonical repository and its exact selected paths. The Web
 group aggregates status only; it cannot create a combined commit or publish
 raw source attachments as application assets.
 
+### Nanning registration (2026-11-06)
+
+TZ explicitly requested the new Nanning residence and its corresponding Git
+Control commit/push capability using the existing Digital Home method. Register
+`homeview-nn-data` at `AgentAssetVault/00_Inbox/HomeViewNN`, owner `agent15`, as
+a fourth independent local root. Nanning application data in `HomeView/homes/nanning`
+remains part of the shared code repository. Initialize the new source repository
+locally without a commit or remote. The same typed commit/push confirmation flow
+applies; push requires an explicitly configured and approved manifest remote,
+which has not been supplied for any residence source root. This registration
+never publishes original floorplans through the HomeView static build.
+
+### Intent1 duplex registration (2026-11-06)
+
+TZ requested Intent1 with the same publication and Git Control route as Nanning.
+Register `homeview-intent1-data` at `AgentAssetVault/00_Inbox/HomeViewIntent1`,
+owner `agent15`, as a fifth independent local root. Intent1 application data
+remains in `HomeView/homes/intent1`. Initialize the source root locally on main
+without a commit or remote; reuse the existing typed commit/push confirmations.
+Push stays unavailable until an explicit approved manifest remote is supplied.
+Original attachments never become HomeView static assets.
+
 Only these state-changing product operations are exposed:
 
 ```text
