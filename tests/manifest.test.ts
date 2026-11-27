@@ -31,3 +31,23 @@ describe("Agent11 extension Git Control registration", () => {
     });
   });
 });
+
+describe("Agent16 StockSim Git Control registration", () => {
+  test("registers agent16-stockmkt with private GitHub remote", () => {
+    const manifest = createDefaultManifest("/Users/tristanzh/agent");
+    const target = manifest.targets.find((entry) => entry.id === "agent16-stockmkt");
+
+    expect(target).toEqual({
+      id: "agent16-stockmkt",
+      agent: "Agent16",
+      ownerId: "agent16",
+      kind: "business",
+      lifecycle: "active",
+      label: "StockSim HK",
+      path: "/Users/tristanzh/agent/agent16-Stockmkt",
+      remote: "https://github.com/tristanzh-dotcom/agent16-stockmkt.git",
+      visibility: "private",
+      required: true,
+    });
+  });
+});

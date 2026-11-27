@@ -249,6 +249,18 @@ export function createDefaultManifest(root: string): RepoManifest {
         required: true
       },
       {
+        id: "agent16-stockmkt",
+        agent: "Agent16",
+        ownerId: "agent16",
+        kind: "business",
+        lifecycle: "active",
+        label: "StockSim HK",
+        path: `${base}/agent16-Stockmkt`,
+        remote: "https://github.com/tristanzh-dotcom/agent16-stockmkt.git",
+        visibility: "private",
+        required: true
+      },
+      {
         id: "web-platform",
         agent: null,
         ownerId: "agent00",
