@@ -39,9 +39,30 @@ export interface GitControlDispatchResponse {
   body: unknown;
 }
 
+const MAX_BODY_BYTES = 256 * 1024;
+const WEB_PORT = 3000;
+
 export function createGitControlHttpServer(options: GitControlHttpServerOptions): Server {
   return createServer(async (request, response) => {
     try {
+      const host = readSingleHeader(request, "host")?.toLowerCase();
+      if (!host || !isLocalHost(host, request.socket.localPort)) {
+        sendBoundaryError(response, 403, "AGENT08_UNTRUSTED_HOST");
+        return;
+      }
+      if (request.method === "POST") {
+        const origin = readSingleHeader(request, "origin");
+        if ((origin !== undefined && origin !== `http://${host}`) ||
+            readSingleHeader(request, "sec-fetch-site") === "cross-site") {
+          sendBoundaryError(response, 403, "AGENT08_UNTRUSTED_ORIGIN");
+          return;
+        }
+        const mediaType = readSingleHeader(request, "content-type")?.split(";", 1)[0].trim().toLowerCase();
+        if (mediaType !== "application/json") {
+          sendBoundaryError(response, 415, "AGENT08_JSON_REQUIRED");
+          return;
+        }
+      }
       const body = request.method === "POST" ? await readJsonBody(request) : undefined;
       const result = await dispatchGitControlHttpRequest(options.service, {
         method: request.method ?? "GET",
@@ -49,7 +70,16 @@ export function createGitControlHttpServer(options: GitControlHttpServerOptions)
         body,
       });
       sendJson(response, result.status, result.body);
-    } catch (_error) {
+    } catch (error) {
+      if (response.destroyed) return;
+      if (error instanceof FinalizationError) {
+        if (error.code === "AGENT08_BODY_TOO_LARGE") {
+          sendBoundaryError(response, 413, error.code);
+        } else {
+          sendJson(response, finalizationHttpStatus(error.code), finalizationErrorBody(error));
+        }
+        return;
+      }
       sendJson(response, 500, serviceUnavailableBody());
     }
   });
@@ -63,27 +93,27 @@ export async function dispatchGitControlHttpRequest(
     const body = await dispatchGitControlHttpRequestUnsafe(service, request);
     return {
       status: body.status,
-      headers: { "content-type": "application/json; charset=utf-8" },
+      headers: jsonHeaders,
       body: body.body,
     };
   } catch (error) {
     if (error instanceof FinalizationError) {
       return {
-        status: 409,
-        headers: { "content-type": "application/json; charset=utf-8" },
+        status: finalizationHttpStatus(error.code),
+        headers: jsonHeaders,
         body: finalizationErrorBody(error),
       };
     }
     if (isScanRequest(request)) {
       return {
         status: 503,
-        headers: { "content-type": "application/json; charset=utf-8" },
+        headers: jsonHeaders,
         body: unverifiedScanBody(),
       };
     }
     return {
       status: 500,
-      headers: { "content-type": "application/json; charset=utf-8" },
+      headers: jsonHeaders,
       body: serviceUnavailableBody(),
     };
   }
@@ -93,7 +123,13 @@ async function dispatchGitControlHttpRequestUnsafe(
   service: GitControlHttpService,
   request: GitControlDispatchRequest,
 ): Promise<{ status: number; body: unknown }> {
-  const url = new URL(request.path, "http://127.0.0.1");
+  let url: URL;
+  try {
+    url = new URL(request.path, "http://127.0.0.1");
+    decodeURIComponent(url.pathname);
+  } catch {
+    throw new FinalizationError("FINALIZATION_REQUEST_INVALID");
+  }
 
   if (request.method === "GET" && url.pathname === "/api/git-control/scan") {
     return { status: 200, body: await service.scan() };
@@ -174,24 +210,60 @@ async function dispatchGitControlHttpRequestUnsafe(
 }
 
 async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+  if (Number(request.headers["content-length"] ?? 0) > MAX_BODY_BYTES) {
+    throw new FinalizationError("AGENT08_BODY_TOO_LARGE");
+  }
   const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  let bytes = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MAX_BODY_BYTES) throw new FinalizationError("AGENT08_BODY_TOO_LARGE");
+    chunks.push(buffer);
   }
   if (chunks.length === 0) return {};
   const raw = Buffer.concat(chunks).toString("utf8");
   if (!raw.trim()) return {};
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new FinalizationError("FINALIZATION_REQUEST_INVALID");
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("request body must be a JSON object");
+    throw new FinalizationError("FINALIZATION_REQUEST_INVALID");
   }
   return parsed as Record<string, unknown>;
 }
 
+const jsonHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+
+function readSingleHeader(request: IncomingMessage, name: string): string | undefined {
+  const values = request.headersDistinct[name];
+  if (!values) return undefined;
+  return values.length === 1 ? values[0] : "";
+}
+
+function isLocalHost(host: string, listenerPort: number | undefined): boolean {
+  return ["127.0.0.1", "localhost", "[::1]"].some((address) =>
+    host === `${address}:${listenerPort}` || host === `${address}:${WEB_PORT}`);
+}
+
+function sendBoundaryError(response: ServerResponse, status: number, code: string): void {
+  response.setHeader("connection", "close");
+  sendJson(response, status, { error: { code } });
+}
+
 function sendJson(response: ServerResponse, status: number, body: unknown): void {
   response.statusCode = status;
-  response.setHeader("content-type", "application/json; charset=utf-8");
+  for (const [name, value] of Object.entries(jsonHeaders)) response.setHeader(name, value);
   response.end(`${JSON.stringify(body)}\n`);
+}
+
+function finalizationHttpStatus(code: string): number {
+  if (["FINALIZATION_REPOSITORY_NOT_ALLOWED", "FINALIZATION_PLAN_NOT_FOUND", "FINALIZATION_ATTEMPT_NOT_FOUND"].includes(code)) return 404;
+  if (["FINALIZATION_REQUEST_INVALID", "FINALIZATION_ID_INVALID", "FINALIZATION_PROPOSAL_SOURCE_INVALID"].includes(code)) return 400;
+  return 409;
 }
 
 function serviceUnavailableBody(): unknown {
@@ -224,7 +296,7 @@ function finalizationErrorBody(error: FinalizationError): unknown {
       code: error.code,
       ...(error.operationId === undefined ? {} : { operationId: error.operationId }),
       outcome,
-      ...publicFinalizationOutcomeCopy(outcome),
+      ...publicFinalizationOutcomeCopy(outcome, error.code),
     },
   };
 }
@@ -276,7 +348,9 @@ function publicFinalizationPlan(plan: FinalizationPlan): PublicFinalizationPlan 
     createdAt: plan.createdAt,
     expiresAt: plan.expiresAt,
   };
-  if (plan.operation === "push") return { operation: "push", ...display, expectedHead: plan.expectedHead };
+  if (plan.operation === "push") {
+    return { operation: "push", ...display, expectedHead: plan.expectedHead, expectedRemoteOid: plan.expectedRemoteOid };
+  }
   return {
     operation: "commit",
     ...display,
@@ -308,6 +382,7 @@ export function publicFinalizationOutcome(code: string): FinalizationOutcome {
     "FINALIZATION_SELECTION_DECLARATION_INVALID",
     "FINALIZATION_SELECTION_DECLARATION_REQUIRED",
     "FINALIZATION_PATHS_REQUIRED",
+    "FINALIZATION_PATH_LIMIT_EXCEEDED",
     "FINALIZATION_PATH_INVALID",
     "FINALIZATION_PATH_DUPLICATE",
     "FINALIZATION_PATH_BLOCKED",
@@ -319,6 +394,11 @@ export function publicFinalizationOutcome(code: string): FinalizationOutcome {
     "FINALIZATION_COMMIT_MESSAGE_INVALID",
     "FINALIZATION_RATIONALE_INVALID",
     "FINALIZATION_BRANCH_INVALID",
+    "FINALIZATION_DETACHED_HEAD",
+    "FINALIZATION_HEAD_INVALID",
+    "FINALIZATION_MANIFEST_REMOTE_INVALID",
+    "FINALIZATION_REMOTE_MISMATCH",
+    "FINALIZATION_REPOSITORY_IDENTITY_MISMATCH",
     "FINALIZATION_PROPOSAL_SOURCE_INVALID",
     "FINALIZATION_REQUEST_INVALID",
     "MIXED_PATH_REQUIRES_OWNER_SPLIT",
@@ -328,23 +408,30 @@ export function publicFinalizationOutcome(code: string): FinalizationOutcome {
   return "execution_failed";
 }
 
-function publicFinalizationOutcomeCopy(outcome: FinalizationOutcome): {
+function publicFinalizationOutcomeCopy(outcome: FinalizationOutcome, code: string): {
   title: string;
   summary: string;
   suggestedAction: string;
 } {
   if (outcome === "proposal_stale") {
+    const summary = code === "FINALIZATION_REMOTE_DRIFT"
+      ? "The approved remote destination or branch state changed before finalization."
+      : code === "FINALIZATION_SELECTED_STATE_DRIFT" || code === "FINALIZATION_SELECTED_PATHS_DRIFT"
+        ? "The approved selected paths or content changed before finalization."
+        : "The approved local repository, branch, or HEAD changed before finalization.";
     return {
       title: "Proposal needs refresh",
-      summary: "The approved selected content changed before finalization.",
+      summary,
       suggestedAction: "Ask Codex to prepare a new proposal, then review and confirm it.",
     };
   }
   if (outcome === "confirmation_expired") {
     return {
-      title: "Confirmation expired",
-      summary: "The confirmation for this finalization plan has expired.",
-      suggestedAction: "Prepare or confirm the unchanged plan again before finalization.",
+      title: code === "FINALIZATION_PLAN_EXPIRED" ? "Proposal expired" : "Confirmation expired",
+      summary: code === "FINALIZATION_PLAN_EXPIRED"
+        ? "The finalization plan has expired."
+        : "The confirmation for this finalization plan has expired.",
+      suggestedAction: "Prepare the same selection again, review it, and confirm the new plan.",
     };
   }
   if (outcome === "proposal_rejected") {

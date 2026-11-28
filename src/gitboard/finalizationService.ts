@@ -174,9 +174,14 @@ export function createFinalizationService({
         afterOid: error instanceof FinalizationError ? error.afterOid : null,
         branch: plan.branch,
         completedAt: now().toISOString(),
-        outputSummary: error instanceof FinalizationError && error.afterOid
-          ? "Execution failed after the repository or remote state changed; inspect it before retrying."
-          : "Finalization blocked before a verified result.",
+        outputSummary: [
+          error instanceof FinalizationError && error.afterOid
+            ? "Execution failed after the repository or remote state changed; inspect it before retrying."
+            : "Finalization blocked before a verified result.",
+          error instanceof FinalizationError && error.selectedPathsMayBeStaged
+            ? "Selected paths may already be staged."
+            : "",
+        ].filter(Boolean).join(" "),
       };
       await store.recordReceipt(receipt);
       if (error instanceof FinalizationError) throw error;
@@ -188,21 +193,9 @@ export function createFinalizationService({
   }
 
   async function executeCommit(plan: CommitPlan): Promise<FinalizationReceipt> {
-    const current = await git.inspectCommit(plan.canonicalRepoPath, plan.selectedPaths);
-    assertEqual(current.canonicalRepoPath, plan.canonicalRepoPath, "FINALIZATION_REPOSITORY_DRIFT");
-    assertEqual(current.branch, plan.branch, "FINALIZATION_BRANCH_DRIFT");
-    assertEqual(current.head, plan.expectedHead, "FINALIZATION_HEAD_DRIFT");
-    assertEqual(
-      current.selectedStateDigest,
-      plan.selectedStateDigest,
-      "FINALIZATION_SELECTED_STATE_DRIFT",
-    );
-    assertStringArrayEqual(
-      current.selectedPaths,
-      plan.selectedPaths,
-      "FINALIZATION_SELECTED_PATHS_DRIFT",
-    );
-    const result = await git.commitSelected(plan.canonicalRepoPath, {
+    const target = currentTarget(plan.repoId);
+    const result = await git.commitSelected(target.path, {
+      expectedCanonicalRepoPath: plan.canonicalRepoPath,
       branch: plan.branch,
       expectedHead: plan.expectedHead,
       selectedPaths: plan.selectedPaths,
@@ -226,14 +219,17 @@ export function createFinalizationService({
   }
 
   async function executePush(plan: PushPlan): Promise<FinalizationReceipt> {
-    const current = await git.inspectPush(plan.canonicalRepoPath, plan.remoteUrl);
-    assertEqual(current.canonicalRepoPath, plan.canonicalRepoPath, "FINALIZATION_REPOSITORY_DRIFT");
-    assertEqual(current.branch, plan.branch, "FINALIZATION_BRANCH_DRIFT");
-    assertEqual(current.head, plan.expectedHead, "FINALIZATION_HEAD_DRIFT");
-    assertEqual(current.remoteUrl, plan.remoteUrl, "FINALIZATION_REMOTE_DRIFT");
-    assertEqual(current.remoteRef, plan.remoteRef, "FINALIZATION_REMOTE_DRIFT");
-    assertEqual(current.remoteOid, plan.expectedRemoteOid, "FINALIZATION_REMOTE_DRIFT");
-    const result = await git.pushExact(plan.canonicalRepoPath, current);
+    const target = currentTarget(plan.repoId);
+    if (target.remote !== plan.remoteUrl) throw new FinalizationError("FINALIZATION_REMOTE_DRIFT");
+    const result = await git.pushExact(target.path, {
+      canonicalRepoPath: plan.canonicalRepoPath,
+      branch: plan.branch,
+      head: plan.expectedHead,
+      remote: plan.remote,
+      remoteUrl: plan.remoteUrl,
+      remoteRef: plan.remoteRef,
+      remoteOid: plan.expectedRemoteOid,
+    });
     return {
       schemaVersion: 1,
       operationId: plan.operationId,
@@ -248,6 +244,12 @@ export function createFinalizationService({
       completedAt: now().toISOString(),
       outputSummary: result.outputSummary,
     };
+  }
+
+  function currentTarget(repoId: string): RepoManifestEntry {
+    const target = manifest.targets.find((item) => item.id === repoId);
+    if (!target) throw new FinalizationError("FINALIZATION_REPOSITORY_DRIFT");
+    return target;
   }
 
   return {
@@ -388,18 +390,5 @@ function requireSelectionDeclaration(
 ): void {
   if ((source === "codex" || taskIntentId !== null) && selectionDeclaration === null) {
     throw new FinalizationError("FINALIZATION_SELECTION_DECLARATION_REQUIRED");
-  }
-}
-
-function assertEqual<T>(actual: T, expected: T, code: string): void {
-  if (actual !== expected) throw new FinalizationError(code);
-}
-
-function assertStringArrayEqual(actual: string[], expected: string[], code: string): void {
-  if (
-    actual.length !== expected.length ||
-    [...actual].sort().some((value, index) => value !== [...expected].sort()[index])
-  ) {
-    throw new FinalizationError(code);
   }
 }

@@ -1,11 +1,12 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { FinalizationError } from "../src/gitboard/finalizationContracts.js";
+import { canonicalJson } from "../src/gitboard/storageUtils.js";
 import {
   FinalizationGit,
   RealFinalizationGitRunner,
@@ -148,7 +149,8 @@ describe("FinalizationGit", () => {
       "symbolic-ref --quiet --short HEAD": "main",
       "rev-parse --verify HEAD": "a".repeat(40),
       "diff --name-only --diff-filter=U -z": "",
-      "status --porcelain=v1 -z --untracked-files=all -- test/new-feature/case.test.ts test/new-feature/iteration.log": "?? test/new-feature/case.test.ts\0",
+      "status --porcelain=v1 -z --untracked-files=all -- test/new-feature": "?? test/new-feature/case.test.ts\0",
+      "status --porcelain=v1 -z --untracked-files=all -- test/new-feature/case.test.ts": "?? test/new-feature/case.test.ts\0",
       "diff --raw -z --no-ext-diff HEAD -- test/new-feature/case.test.ts": "",
     });
 
@@ -156,6 +158,97 @@ describe("FinalizationGit", () => {
 
     expect(inspection.selectedPaths).toEqual(["test/new-feature/case.test.ts"]);
     expect(inspection.changedPaths).toEqual(["test/new-feature/case.test.ts"]);
+  });
+
+  test("freezes a directory to changed literal paths, including tracked ignored files and deletions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agent08-finalization-directory-exact-"));
+    await git(root, ["init", "-b", "main"]);
+    await git(root, ["config", "user.name", "Agent08 Test"]);
+    await git(root, ["config", "user.email", "agent08-test@example.invalid"]);
+    await mkdir(join(root, "work", "dist"), { recursive: true });
+    await writeFile(join(root, "work/dist/tracked.js"), "before\n");
+    await writeFile(join(root, "work/removed.txt"), "remove\n");
+    await writeFile(join(root, "work/old-name.txt"), "rename\n");
+    await git(root, ["add", "--", "work"]);
+    await writeFile(join(root, ".gitignore"), "dist/\n");
+    await git(root, ["add", "--", ".gitignore"]);
+    await git(root, ["commit", "-m", "test: base"]);
+    await writeFile(join(root, "work/dist/tracked.js"), "after\n");
+    await writeFile(join(root, "work/dist/ignored.js"), "ignored\n");
+    await rm(join(root, "work/removed.txt"));
+    await git(root, ["mv", "--", "work/old-name.txt", "work/new-name.txt"]);
+    await writeFile(join(root, "work/note[1].txt"), "literal filename\n");
+    await writeFile(join(root, "work/:(literal)draft.txt"), "ordinary filename\n");
+    const finalization = new FinalizationGit();
+
+    const plan = await finalization.inspectCommit(root, ["work/"]);
+    expect(plan.selectedPaths).toEqual([
+      "work/:(literal)draft.txt", "work/dist/tracked.js", "work/new-name.txt", "work/note[1].txt", "work/old-name.txt", "work/removed.txt",
+    ]);
+    await writeFile(join(root, "work/note1.txt"), "added after prepare\n");
+    const result = await finalization.commitSelected(root, {
+      expectedCanonicalRepoPath: await realpath(root),
+      expectedHead: plan.head,
+      branch: plan.branch,
+      selectedPaths: plan.selectedPaths,
+      selectedStateDigest: plan.selectedStateDigest,
+      commitMessage: "test: exact directory selection",
+    });
+    expect(result.committedPaths).toEqual(plan.selectedPaths);
+    expect(await git(root, ["status", "--porcelain=v1"])).toBe("?? work/note1.txt\n");
+
+    await writeFile(join(root, "work/.env.local"), "test placeholder\n");
+    await expect(finalization.inspectCommit(root, ["work"])).rejects.toMatchObject({ code: "FINALIZATION_PATH_BLOCKED" });
+    await expect(finalization.inspectCommit(root, ["work/node_modules/example.js"])).rejects.toMatchObject({ code: "FINALIZATION_PATH_BLOCKED" });
+    await expect(finalization.inspectCommit(root, [".harness_hitl_lock"])).rejects.toMatchObject({ code: "FINALIZATION_PATH_BLOCKED" });
+  });
+
+  test("hashes an approved leaf link while rejecting symlink parents before reading paths", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agent08-finalization-symlink-"));
+    const outside = await mkdtemp(join(tmpdir(), "agent08-finalization-symlink-peer-"));
+    await git(root, ["init", "-b", "main"]);
+    await writeFile(join(outside, "sample.txt"), "a fixture\n");
+    await symlink(outside, join(root, "linked"));
+    const finalization = new FinalizationGit();
+    await expect(finalization.inspectCommit(root, ["linked/sample.txt"])).rejects.toMatchObject({ code: "FINALIZATION_PATH_INVALID" });
+    await expect(finalization.inspectCommit(root, ["linked"])).resolves.toMatchObject({ selectedPaths: ["linked"] });
+  });
+
+  test("keeps byte-exact file digests and detects a private-key marker crossing the chunk boundary", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "agent08-finalization-stream-")));
+    const head = "a".repeat(40);
+    const path = "stream.bin";
+    const status = `?? ${path}\0`;
+    const content = Buffer.alloc(70 * 1024, 0);
+    await writeFile(join(root, path), content);
+    const mode = (await lstat(join(root, path))).mode;
+    const finalization = new FinalizationGit(scriptedRunner(root, {
+      "rev-parse --show-toplevel": root,
+      "symbolic-ref --quiet --short HEAD": "main",
+      "rev-parse --verify HEAD": head,
+      "diff --name-only --diff-filter=U -z": "",
+      [`status --porcelain=v1 -z --untracked-files=all -- ${path}`]: status,
+      [`diff --raw -z --no-ext-diff HEAD -- ${path}`]: "",
+    }));
+    const fileStates = [{ path, kind: "file", mode, size: content.length, contentDigest: createHash("sha256").update(content).digest("hex") }];
+    await expect(finalization.inspectCommit(root, [path])).resolves.toMatchObject({
+      selectedStateDigest: createHash("sha256").update(canonicalJson({ head, selectedPaths: [path], status, diff: "", fileStates })).digest("hex"),
+    });
+    const samples = [
+      "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----",
+      "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----",
+      "sk-proj-" + "a".repeat(32),
+      "sk-ant-" + "b".repeat(32),
+      "AIza" + "c".repeat(35),
+      "xoxb-" + "d".repeat(24),
+      "sk_live_" + "e".repeat(24),
+    ];
+    for (const sample of samples) {
+      content.fill(0);
+      content.write(sample, 65_534);
+      await writeFile(join(root, path), content);
+      await expect(finalization.inspectCommit(root, [path])).rejects.toMatchObject({ code: "FINALIZATION_SECRET_DETECTED" });
+    }
   });
 
   test("commits only selected paths while preserving unrelated staged changes", async () => {
@@ -386,6 +479,8 @@ describe("FinalizationGit", () => {
 
     expect(inspection.remoteOid).toBe(remoteOid);
     expect(result.remoteAfterOid).toBe(localOid);
+    expect(calls.filter((args) => args[0] === "ls-remote" && args[2] === "origin")).toHaveLength(2);
+    expect(calls.filter((args) => args[0] === "ls-remote" && args[2] !== "origin")).toHaveLength(1);
     const pushCall = calls.find((args) => args[0] === "push");
     expect(pushCall).toEqual([
       "push",
@@ -517,7 +612,7 @@ describe("FinalizationGit", () => {
     const inspection = await finalizationGit.inspectPush(root, remoteUrl);
 
     await expect(finalizationGit.pushExact(root, inspection)).rejects.toMatchObject({
-      code: "FINALIZATION_REMOTE_MISMATCH",
+      code: "FINALIZATION_REMOTE_DRIFT",
     });
     expect(pushCommands).toBe(0);
   });

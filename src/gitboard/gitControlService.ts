@@ -2,13 +2,14 @@ import {
   createFinalizationService,
   type FinalizationService,
 } from "./finalizationService.js";
-import type {
-  CommitPlan,
-  CommitProposal,
-  FinalizationReceipt,
-  FinalizationStatus,
-  PushPlan,
-  PushProposal,
+import {
+  FinalizationError,
+  type CommitPlan,
+  type CommitProposal,
+  type FinalizationReceipt,
+  type FinalizationStatus,
+  type PushPlan,
+  type PushProposal,
 } from "./finalizationContracts.js";
 import { FinalizationPlanStore } from "./finalizationPlanStore.js";
 import type { GitProxy } from "./gitProxy.js";
@@ -36,6 +37,7 @@ export interface GitControlStashEntry {
 
 export interface GitControlServiceOptions {
   root?: string;
+  storageRoot?: string;
   manifest?: RepoManifest;
   git?: GitProxy;
   finalizationService?: FinalizationService;
@@ -56,8 +58,9 @@ export interface GitControlService {
 }
 
 export function createGitControlService({
-  root = "/Users/tristanzh/agent/agent08-gitboard",
-  manifest = createDefaultManifest("/Users/tristanzh/agent"),
+  root = resolve(dirname(fileURLToPath(import.meta.url)), "../.."),
+  storageRoot,
+  manifest = createDefaultManifest(dirname(root)),
   git = new RealGitProxy(),
   finalizationService,
   now = () => new Date(),
@@ -65,7 +68,8 @@ export function createGitControlService({
   const scanner = new RepoScanner(git);
   const finalization = finalizationService ?? createFinalizationService({
     manifest,
-    store: new FinalizationPlanStore(root),
+    store: new FinalizationPlanStore(root, { storageRoot, now }),
+    now,
   });
 
   async function scan(): Promise<GitControlScanResponse> {
@@ -128,11 +132,9 @@ export function parseStashList(raw: string): GitControlStashEntry[] {
 
 function findTarget(manifest: RepoManifest, repoId: string): RepoManifestEntry {
   const target = manifest.targets.find((item) => item.id === repoId);
-  if (!target) throw new Error(`repo not allowed: ${repoId}`);
+  if (!target) throw new FinalizationError("FINALIZATION_REPOSITORY_NOT_ALLOWED");
   return target;
 }
-
-export const gitControlService = createGitControlService();
 
 function toPublicRepositorySnapshot(
   target: RepoManifestEntry,
@@ -236,11 +238,17 @@ function publicPushability(snapshot: RepoSnapshot): PublicRepositorySnapshot["pu
   if (snapshot.observationState === "unverified") {
     return { ...base, state: "unknown", reasonCode: "OBSERVATION_UNVERIFIED" };
   }
+  if (snapshot.remote === "") {
+    return { state: "not_pushable", commitCount: 0, ahead: 0, behind: 0, reasonCode: "NO_MANIFEST_REMOTE" };
+  }
   if (!snapshot.exists || !snapshot.branch) {
     return { ...base, state: "not_pushable", reasonCode: "BRANCH_NOT_ATTACHED" };
   }
-  if (snapshot.upstreamState === "remote_check_failed" || snapshot.upstreamState === "unknown") {
-    return { ...base, state: "unknown", reasonCode: "REMOTE_CHECK_FAILED" };
+  if (snapshot.lastCommit.sha === null) {
+    return { state: "not_pushable", commitCount: 0, ahead: 0, behind: 0, reasonCode: "NO_COMMITS_TO_PUSH" };
+  }
+  if (snapshot.pushObservationReasonCode) {
+    return { state: "unknown", commitCount: 0, ahead: 0, behind: 0, reasonCode: snapshot.pushObservationReasonCode };
   }
   if (snapshot.behind > 0) {
     return { ...base, state: "not_pushable", reasonCode: "BRANCH_BEHIND_REMOTE" };
@@ -250,3 +258,5 @@ function publicPushability(snapshot: RepoSnapshot): PublicRepositorySnapshot["pu
   }
   return { ...base, state: "not_pushable", reasonCode: "NO_COMMITS_TO_PUSH" };
 }
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";

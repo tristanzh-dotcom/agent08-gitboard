@@ -25,7 +25,7 @@ const manifest: RepoManifest = {
 const dirtyGit: GitProxy = {
   async statusPorcelain() {
     return [
-      "# branch.oid abcdef1234567890",
+      `# branch.oid ${"a".repeat(40)}`,
       "# branch.head main",
       "# branch.upstream origin/main",
       "# branch.ab +1 -0",
@@ -44,11 +44,11 @@ const dirtyGit: GitProxy = {
   async listLargeFiles() {
     return [];
   },
-  async remoteHasBranch() {
-    return true;
+  async remoteBranchState() {
+    return { state: "exists", oid: "b".repeat(40) };
   },
-  async commitsToPushSubjects() {
-    return ["feat: current"];
+  async compareForPush() {
+    return { state: "known", ahead: 1, behind: 0, subjects: ["feat: current"] };
   },
 };
 
@@ -172,6 +172,19 @@ describe("GitControlService v1.4 facade", () => {
     ]);
     expect("prepareMutation" in service).toBe(false);
     expect("mutate" in service).toBe(false);
+  });
+
+  test("distinguishes a local-only repo from a missing remote object and retains dirty Git truth", async () => {
+    const local = { ...manifest.targets[0], id: "local-only", remote: "" };
+    const service = createGitControlService({
+      manifest: { ...manifest, targets: [manifest.targets[0], local] },
+      git: { ...dirtyGit, async compareForPush() { return { state: "missing_remote_object" }; } },
+    });
+    const result = await service.scan();
+    expect(result.repositories).toMatchObject([
+      { repoTruth: { state: "dirty" }, pushability: { state: "unknown", reasonCode: "REMOTE_OID_NOT_LOCAL" } },
+      { repoTruth: { state: "dirty" }, pushability: { state: "not_pushable", reasonCode: "NO_MANIFEST_REMOTE" } },
+    ]);
   });
 
   test("keeps a failed repository detail unverified without a second stash read", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { resolveGitControlListenConfig } from "../src/gitboard/gitControlServerMain.js";
+import { resolveGitControlListenConfig, resolveGitControlPaths } from "../src/gitboard/gitControlServerMain.js";
 
 describe("git control server config", () => {
   test("uses loopback and a stable Agent08 port by default", () => {
@@ -19,5 +19,12 @@ describe("git control server config", () => {
       host: "localhost",
       port: 4108,
     });
+  });
+
+  test("rejects a non-loopback listener and keeps workspace and storage configuration separate", () => {
+    expect(() => resolveGitControlListenConfig({ AGENT08_GIT_CONTROL_HOST: "0.0.0.0" })).toThrow(/loopback/);
+    expect(() => resolveGitControlListenConfig({ AGENT08_GIT_CONTROL_PORT: "-1" })).toThrow(/valid port/);
+    expect(resolveGitControlPaths({ AGENT08_WORKSPACE_ROOT: "/workspace", AGENT08_STORAGE_ROOT: "/tmp/gitboard-records" }))
+      .toMatchObject({ workspaceRoot: "/workspace", storageRoot: "/tmp/gitboard-records" });
   });
 });

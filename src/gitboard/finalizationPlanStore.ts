@@ -20,6 +20,7 @@ const CONFIRMATION_TTL_MS = 60_000;
 export interface FinalizationPlanStoreOptions {
   now?: () => Date;
   tokenGenerator?: () => string;
+  storageRoot?: string;
 }
 
 interface ConsumptionRecord {
@@ -41,13 +42,15 @@ interface AttemptCompletion {
 export class FinalizationPlanStore {
   readonly #now: () => Date;
   readonly #tokenGenerator: () => string;
+  readonly #storageRoot: string;
 
   constructor(
-    private readonly root: string,
+    root: string,
     options: FinalizationPlanStoreOptions = {},
   ) {
     this.#now = options.now ?? (() => new Date());
     this.#tokenGenerator = options.tokenGenerator ?? randomUUID;
+    this.#storageRoot = options.storageRoot ?? join(root, "storage");
   }
 
   async createPlan<T extends FinalizationPlan>(plan: T): Promise<T> {
@@ -123,7 +126,7 @@ export class FinalizationPlanStore {
   }> {
     const plan = await this.readPlan(operationId);
     const now = this.#now();
-    if (now.getTime() > Date.parse(plan.expiresAt)) {
+    if (isExpired(plan.expiresAt, now)) {
       throw new FinalizationError("FINALIZATION_PLAN_EXPIRED");
     }
     if (await this.readConfirmation(operationId)) {
@@ -152,15 +155,14 @@ export class FinalizationPlanStore {
 
   async consume(operationId: string, confirmationToken: string): Promise<FinalizationPlan> {
     const plan = await this.readPlan(operationId);
-    if (this.#now().getTime() > Date.parse(plan.expiresAt)) {
-      throw new FinalizationError("FINALIZATION_PLAN_EXPIRED");
-    }
     if (await this.readConsumption(operationId)) {
       throw new FinalizationError("FINALIZATION_CONFIRMATION_USED");
     }
     const confirmation = await this.readConfirmation(operationId);
+    const now = this.#now();
+    if (isExpired(plan.expiresAt, now)) throw new FinalizationError("FINALIZATION_PLAN_EXPIRED");
     if (!confirmation) throw new FinalizationError("FINALIZATION_CONFIRMATION_REQUIRED");
-    if (this.#now().getTime() > Date.parse(confirmation.expiresAt)) {
+    if (isExpired(confirmation.expiresAt, now)) {
       throw new FinalizationError("FINALIZATION_CONFIRMATION_EXPIRED");
     }
     if (
@@ -173,7 +175,7 @@ export class FinalizationPlanStore {
       schemaVersion: 1,
       operationId,
       planDigest: plan.planDigest,
-      consumedAt: this.#now().toISOString(),
+      consumedAt: now.toISOString(),
     };
     try {
       await writeJsonExclusive(this.path("consumptions", operationId), consumption);
@@ -211,10 +213,18 @@ export class FinalizationPlanStore {
     if (await this.readConsumption(operationId)) {
       return { operationId, status: "consumed", attempt: completedAttempt, plan, receipt: null };
     }
-    if (await this.readConfirmation(operationId)) {
-      return { operationId, status: "confirmed", attempt: completedAttempt, plan, receipt: null };
-    }
-    return { operationId, status: completedAttempt.status, attempt: completedAttempt, plan, receipt: null };
+    const confirmation = await this.readConfirmation(operationId);
+    const status = confirmation ? "confirmed" : completedAttempt.status;
+    const now = this.#now();
+    const expiredCode = plan && isExpired(plan.expiresAt, now)
+      ? "FINALIZATION_PLAN_EXPIRED"
+      : confirmation && isExpired(confirmation.expiresAt, now)
+        ? "FINALIZATION_CONFIRMATION_EXPIRED"
+        : null;
+    const visibleAttempt: FinalizationAttempt = expiredCode
+      ? { ...completedAttempt, outcome: "confirmation_expired", resultCode: expiredCode }
+      : completedAttempt;
+    return { operationId, status, attempt: visibleAttempt, plan, receipt: null };
   }
 
   private async readAttempt(operationId: string): Promise<FinalizationAttempt> {
@@ -243,8 +253,13 @@ export class FinalizationPlanStore {
     kind: "plans" | "confirmations" | "consumptions" | "receipts" | "attempts" | "attempt-completions",
     operationId: string,
   ): string {
-    return join(this.root, "storage", "finalization", kind, `${operationId}.json`);
+    return join(this.#storageRoot, "finalization", kind, `${operationId}.json`);
   }
+}
+
+function isExpired(expiresAt: string, now: Date): boolean {
+  const deadline = Date.parse(expiresAt);
+  return !Number.isFinite(deadline) || now.getTime() >= deadline;
 }
 
 function persistedAttempt(attempt: FinalizationAttempt): FinalizationAttempt {

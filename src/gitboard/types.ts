@@ -106,6 +106,7 @@ export interface RepoSnapshot {
   behind: number;
   commitsToPushCount: number;
   commitsToPushSubjects: string[];
+  pushObservationReasonCode?: "REMOTE_OID_NOT_LOCAL" | "REMOTE_CHECK_FAILED" | null;
   lastCommit: {
     sha: string | null;
     subject: string | null;

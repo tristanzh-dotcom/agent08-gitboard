@@ -14,13 +14,15 @@ export class FinalizationError extends Error {
   readonly code: string;
   readonly operationId: string | undefined;
   readonly afterOid: string | null;
+  readonly selectedPathsMayBeStaged: boolean;
 
-  constructor(code: string, detail?: string, operationId?: string, afterOid?: string | null) {
+  constructor(code: string, detail?: string, operationId?: string, afterOid?: string | null, selectedPathsMayBeStaged = false) {
     super(detail ? `${code}: ${detail}` : code);
     this.name = "FinalizationError";
     this.code = code;
     this.operationId = operationId;
     this.afterOid = afterOid ?? null;
+    this.selectedPathsMayBeStaged = selectedPathsMayBeStaged;
   }
 }
 
@@ -154,6 +156,7 @@ export interface PublicCommitPlan extends PublicBaseFinalizationPlan {
 export interface PublicPushPlan extends PublicBaseFinalizationPlan {
   operation: "push";
   expectedHead: string;
+  expectedRemoteOid?: string | null;
 }
 
 export type PublicFinalizationPlan = PublicCommitPlan | PublicPushPlan;

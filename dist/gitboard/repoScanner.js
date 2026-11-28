@@ -31,15 +31,22 @@ export class RepoScanner {
             const parsedCommit = parseLastCommit(lastCommit);
             const branch = normalizeBranch(parsedStatus.branch);
             const remoteTrackingBranch = branch ? `origin/${branch}` : null;
-            const remoteBranchState = branch ? await this.remoteBranchState(target.path, branch) : "unknown";
-            const remoteHasBranch = remoteBranchState === "exists";
-            const commitsToPushSubjects = branch && remoteBranchState !== "unknown" && this.git.commitsToPushSubjects
-                ? (await this.git.commitsToPushSubjects(target.path, branch, remoteHasBranch)).slice(0, 5)
-                : [];
+            const remote = branch && target.remote && this.git.remoteBranchState
+                ? await this.git.remoteBranchState(target.path, branch, target.remote)
+                : { state: "unknown", oid: null };
+            const comparison = parsedStatus.head && remote.state !== "unknown" && this.git.compareForPush
+                ? await this.git.compareForPush(target.path, parsedStatus.head, remote.oid)
+                : null;
+            const compared = comparison?.state === "known" ? comparison : null;
+            const pushObservationReasonCode = comparison?.state === "missing_remote_object"
+                ? "REMOTE_OID_NOT_LOCAL"
+                : !compared && target.remote && branch && parsedCommit.sha !== null
+                    ? "REMOTE_CHECK_FAILED"
+                    : null;
             const upstreamState = determineUpstreamState({
                 branch,
                 upstream: parsedStatus.upstream,
-                remoteBranchState
+                remoteBranchState: remote.state
             });
             return {
                 id: target.id,
@@ -52,12 +59,13 @@ export class RepoScanner {
                 branch,
                 upstream: parsedStatus.upstream,
                 remoteTrackingBranch,
-                remoteHasBranch,
+                remoteHasBranch: remote.state === "exists",
                 upstreamState,
-                ahead: parsedStatus.ahead,
-                behind: parsedStatus.behind,
-                commitsToPushCount: commitsToPushSubjects.length,
-                commitsToPushSubjects,
+                ahead: compared?.ahead ?? parsedStatus.ahead,
+                behind: compared?.behind ?? parsedStatus.behind,
+                commitsToPushCount: compared?.ahead ?? 0,
+                commitsToPushSubjects: compared?.subjects.slice(0, 5) ?? [],
+                pushObservationReasonCode,
                 lastCommit: parsedCommit,
                 dirty: {
                     ...parsedStatus.dirty,
@@ -78,13 +86,6 @@ export class RepoScanner {
             return unverifiedRepoSnapshot(target, await this.pathProbe.exists(target.path));
         }
     }
-    async remoteBranchState(repoPath, branch) {
-        if (this.git.remoteBranchState)
-            return this.git.remoteBranchState(repoPath, branch);
-        if (this.git.remoteHasBranch)
-            return (await this.git.remoteHasBranch(repoPath, branch)) ? "exists" : "missing";
-        return "unknown";
-    }
 }
 function parseStatusPorcelain(status) {
     const dirty = {
@@ -98,11 +99,21 @@ function parseStatusPorcelain(status) {
         largeFiles: []
     };
     let branch = null;
+    let head = null;
     let upstream = null;
     let ahead = 0;
     let behind = 0;
-    const records = status.includes("\0") ? status.split("\0") : status.split("\n");
-    for (const line of records.filter(Boolean)) {
+    const zeroTerminated = status.includes("\0");
+    const records = status.split(zeroTerminated ? "\0" : "\n");
+    const renameOrigins = [];
+    for (let index = 0; index < records.length; index += 1) {
+        const line = records[index];
+        if (line.startsWith("# branch.oid ")) {
+            const oid = line.slice("# branch.oid ".length);
+            if (/^[a-f0-9]{40}$/.test(oid))
+                head = oid;
+            continue;
+        }
         if (line.startsWith("# branch.head ")) {
             branch = line.slice("# branch.head ".length);
             continue;
@@ -133,15 +144,18 @@ function parseStatusPorcelain(status) {
                 dirty.deleted.push(filePath);
             else if (xy.includes("A"))
                 dirty.added.push(filePath);
-            else if (xy.includes("M"))
+            else if (/[MT]/.test(xy))
                 dirty.modified.push(filePath);
             continue;
         }
         if (line.startsWith("2 ")) {
-            const tabIndex = line.indexOf("\t");
-            const filePath = tabIndex >= 0 ? line.slice(tabIndex + 1) : line.split(" ").slice(9).join(" ");
+            const parts = line.split(" ");
+            const path = parts.slice(9).join(" ");
+            const [filePath, originalPath] = zeroTerminated ? [path, records[++index]] : path.split("\t");
             if (filePath)
                 dirty.renamed.push(filePath);
+            if (originalPath && parts[8]?.startsWith("R"))
+                renameOrigins.push(originalPath);
             continue;
         }
         if (line.startsWith("u ")) {
@@ -150,7 +164,9 @@ function parseStatusPorcelain(status) {
                 dirty.unmerged.push(filePath);
         }
     }
-    return { branch, upstream, ahead, behind, dirty };
+    const reported = new Set([...dirty.added, ...dirty.modified, ...dirty.deleted, ...dirty.renamed, ...dirty.untracked, ...dirty.unmerged]);
+    dirty.deleted.push(...renameOrigins.filter((path) => !reported.has(path)));
+    return { branch, head, upstream, ahead, behind, dirty };
 }
 function parseLastCommit(raw) {
     const trimmed = raw.trim();

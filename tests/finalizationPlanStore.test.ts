@@ -69,7 +69,8 @@ describe("FinalizationPlanStore", () => {
 
   test("reports a ready attempt together with its immutable proposal plan", async () => {
     const root = await mkdtemp(join(tmpdir(), "agent08-finalization-ready-attempt-"));
-    const store = new FinalizationPlanStore(root);
+    let clock = new Date(commitPlan.createdAt);
+    const store = new FinalizationPlanStore(root, { now: () => clock });
     const plan = { ...commitPlan, operationId: "attempt-ready" };
     const attempt: FinalizationAttempt = {
       schemaVersion: 1,
@@ -93,6 +94,13 @@ describe("FinalizationPlanStore", () => {
       plan,
       receipt: null,
     });
+    clock = new Date(plan.expiresAt);
+    await expect(store.status(plan.operationId)).resolves.toMatchObject({
+      status: "ready",
+      attempt: { outcome: "confirmation_expired", resultCode: "FINALIZATION_PLAN_EXPIRED" },
+      receipt: null,
+    });
+    await expect(store.confirm(plan.operationId)).rejects.toMatchObject({ code: "FINALIZATION_PLAN_EXPIRED" });
   });
 
   test("persists an immutable plan without creating confirmation", async () => {
@@ -161,11 +169,28 @@ describe("FinalizationPlanStore", () => {
       now: () => now,
       tokenGenerator: () => "confirm-token-2",
     });
+    await expiredStore.createAttempt({
+      schemaVersion: 1,
+      operationId: "op-commit-2",
+      operation: "commit",
+      repoId: commitPlan.repoId,
+      proposalSource: "manual",
+      status: "ready",
+      outcome: "ready_for_confirmation",
+      resultCode: "FINALIZATION_PLAN_PREPARED",
+      createdAt: commitPlan.createdAt,
+      completedAt: commitPlan.createdAt,
+    });
     await expiredStore.createPlan({ ...commitPlan, operationId: "op-commit-2" });
     await expiredStore.confirm("op-commit-2");
-    now = new Date("2026-07-30T10:03:00.001Z");
+    now = new Date("2026-07-30T10:02:00.000Z");
     await expect(expiredStore.consume("op-commit-2", "confirm-token-2")).rejects.toMatchObject({
       code: "FINALIZATION_CONFIRMATION_EXPIRED",
+    });
+    await expect(expiredStore.status("op-commit-2")).resolves.toMatchObject({
+      status: "confirmed",
+      attempt: { outcome: "confirmation_expired", resultCode: "FINALIZATION_CONFIRMATION_EXPIRED" },
+      receipt: null,
     });
   });
 

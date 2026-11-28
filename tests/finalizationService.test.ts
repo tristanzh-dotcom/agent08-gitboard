@@ -57,7 +57,7 @@ const pushInspection: PushInspection = {
 describe("FinalizationService", () => {
   test("keeps an initial commit bound to the unborn branch through confirmation", async () => {
     const unborn = { ...commitInspection, head: null };
-    const fixture = await createFixture({ commitInspections: [unborn, unborn] });
+    const fixture = await createFixture({ commitInspections: [unborn] });
     const prepared = await fixture.service.prepareCommit("agent08-gitboard", {
       selectedPaths: unborn.selectedPaths,
       commitMessage: "feat: initial selected file",
@@ -267,6 +267,7 @@ describe("FinalizationService", () => {
       taskIntentId: "agent08/thin-finalization",
     });
     expect(fixture.commitCalls).toEqual([{
+      expectedCanonicalRepoPath: repoPath,
       branch: "main",
       expectedHead: head,
       selectedPaths: commitInspection.selectedPaths,
@@ -276,12 +277,10 @@ describe("FinalizationService", () => {
   });
 
   test("consumes confirmation then fails closed when selected content drifts", async () => {
-    const fixture = await createFixture({
-      commitInspections: [
-        commitInspection,
-        { ...commitInspection, selectedStateDigest: "e".repeat(64) },
-      ],
-    });
+    const fixture = await createFixture();
+    fixture.git.commitSelected = async () => {
+      throw new FinalizationError("FINALIZATION_SELECTED_STATE_DRIFT");
+    };
     const prepared = await fixture.service.prepareCommit("agent08-gitboard", {
       selectedPaths: commitInspection.selectedPaths,
       commitMessage: "fix(agent08): bind selected content",
@@ -358,12 +357,10 @@ describe("FinalizationService", () => {
   });
 
   test("rejects local or remote push drift before invoking Git push", async () => {
-    const fixture = await createFixture({
-      pushInspections: [
-        pushInspection,
-        { ...pushInspection, remoteOid: "f".repeat(40) },
-      ],
-    });
+    const fixture = await createFixture();
+    fixture.git.pushExact = async () => {
+      throw new FinalizationError("FINALIZATION_REMOTE_DRIFT");
+    };
     const prepared = await fixture.service.preparePush("agent08-gitboard");
     const confirmation = await fixture.service.confirmFinalization(prepared.operationId);
 
@@ -376,11 +373,10 @@ describe("FinalizationService", () => {
 
 async function createFixture(options: {
   commitInspections?: CommitInspection[];
-  pushInspections?: PushInspection[];
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent08-finalization-service-"));
-  const commitInspections = [...(options.commitInspections ?? [commitInspection, commitInspection])];
-  const pushInspections = [...(options.pushInspections ?? [pushInspection, pushInspection])];
+  const commitInspections = [...(options.commitInspections ?? [commitInspection])];
+  const pushInspections = [pushInspection];
   const commitCalls: CommitExecutionInput[] = [];
   const pushCalls: PushInspection[] = [];
   const git = {

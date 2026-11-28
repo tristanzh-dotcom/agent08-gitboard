@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstat, readdir, readFile, readlink, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { isAbsolute, join, posix } from "node:path";
 import { promisify } from "node:util";
 import { FinalizationError } from "./finalizationContracts.js";
@@ -11,20 +12,16 @@ const execFileAsync = promisify(execFile);
 const FULL_OID = /^[a-f0-9]{40}$/;
 const SAFE_BRANCH = /^(?!-)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]+$/;
 const SAFE_REMOTE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.git$/;
-const BLOCKED_PATH_PREFIXES = [
-  "node_modules/",
-  "storage/",
-  ".cache/",
-  ".pytest_cache/",
-  ".vite/",
-  "build/",
-  "coverage/",
-];
+const BLOCKED_SEGMENTS = new Set(["node_modules", ".git", ".cache", ".pytest_cache", ".vite", "coverage", ".superpowers"]);
+const MAX_SELECTED_PATHS = 2_000;
+const MAX_PATH_BYTES = 64 * 1024;
+const FILE_CHUNK_SIZE = 64 * 1024;
+const SECRET_OVERLAP = 256;
 const SECRET_PATTERNS: Array<{ kind: string; pattern: RegExp }> = [
-  { kind: "private_key", pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
-  { kind: "github_token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b/ },
+  { kind: "private_key", pattern: /-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/ },
+  { kind: "github_token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40})/ },
   { kind: "aws_access_key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
-  { kind: "api_key", pattern: /\bsk-[A-Za-z0-9]{32,}\b/ },
+  { kind: "api_key", pattern: /\b(?:sk-(?:(?:proj|ant)-[A-Za-z0-9_-]{24}|[A-Za-z0-9]{32})|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{20}|sk_live_[A-Za-z0-9]{16})/ },
 ];
 
 export interface FinalizationGitRunner {
@@ -41,6 +38,7 @@ export interface CommitInspection {
 }
 
 export interface CommitExecutionInput {
+  expectedCanonicalRepoPath?: string;
   branch: string;
   expectedHead: string | null;
   selectedPaths: string[];
@@ -72,7 +70,7 @@ export interface PushExecutionResult {
 
 export class RealFinalizationGitRunner implements FinalizationGitRunner {
   async run(repoPath: string, args: string[]): Promise<string> {
-    const { stdout, stderr } = await execFileAsync("git", args, {
+    const { stdout } = await execFileAsync("git", args, {
       cwd: repoPath,
       timeout: 30_000,
       maxBuffer: 10 * 1024 * 1024,
@@ -81,9 +79,10 @@ export class RealFinalizationGitRunner implements FinalizationGitRunner {
         HOME: process.env.HOME,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_TERMINAL_PROMPT: "0",
+        GIT_LITERAL_PATHSPECS: "1",
       },
     });
-    return stdout || stderr;
+    return stdout;
   }
 }
 
@@ -93,31 +92,49 @@ export class FinalizationGit {
   async inspectCommit(repoPath: string, paths: string[]): Promise<CommitInspection> {
     const selectedPathRequests = normalizeSelectedPaths(paths, { allowDirectorySuffix: true });
     const repository = await this.inspectLocalRepository(repoPath);
-    const expandedSelection = await expandSelectedPaths(repository.canonicalRepoPath, selectedPathRequests);
+    return this.inspectCommitSelection(repository, selectedPathRequests, true);
+  }
+
+  private async inspectCommitSelection(
+    repository: Pick<CommitInspection, "canonicalRepoPath" | "branch" | "head">,
+    requestedPaths: string[],
+    allowDirectories: boolean,
+  ): Promise<CommitInspection> {
+    const directoryRequests = new Set<string>();
+    for (const path of requestedPaths) {
+      const metadata = await selectedPathMetadata(repository.canonicalRepoPath, path);
+      if (!metadata?.isDirectory()) continue;
+      if (!allowDirectories) throw new FinalizationError("FINALIZATION_SELECTED_PATHS_DRIFT");
+      directoryRequests.add(path);
+    }
     const unmerged = parseNullList(
       await this.runner.run(repository.canonicalRepoPath, ["diff", "--name-only", "--diff-filter=U", "-z"]),
     );
     if (unmerged.length > 0) throw new FinalizationError("FINALIZATION_UNMERGED_PATHS");
 
-    const status = await this.runner.run(repository.canonicalRepoPath, [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-      "--",
-      ...expandedSelection.paths,
-    ]);
+    let status = await this.readSelectionStatus(repository.canonicalRepoPath, requestedPaths);
     const changedPaths = parsePorcelainV1Paths(status);
-    const selectedPaths = expandedSelection.paths.filter((path) => changedPaths.includes(path));
-    for (const path of expandedSelection.paths) {
-      const cameFromDirectory = [...expandedSelection.directoryRequests].some((directory) => path.startsWith(`${directory}/`));
-      if (!changedPaths.includes(path) && !cameFromDirectory) {
+    const changedSet = new Set(changedPaths);
+    for (const path of requestedPaths) {
+      if (!directoryRequests.has(path) && !changedSet.has(path)) {
         throw new FinalizationError("FINALIZATION_PATH_UNCHANGED", path);
       }
     }
-    for (const directory of expandedSelection.directoryRequests) {
+    const directories = [...directoryRequests];
+    const selectedPaths = directoryRequests.size === 0 ? requestedPaths : changedPaths.filter((path) =>
+      requestedPaths.includes(path) || directories.some((directory) => path.startsWith(`${directory}/`)));
+    for (const directory of directories) {
       if (!selectedPaths.some((path) => path.startsWith(`${directory}/`))) {
         throw new FinalizationError("FINALIZATION_PATH_UNCHANGED", directory);
+      }
+    }
+    assertPathBudget(selectedPaths);
+    for (const path of selectedPaths) validateSelectedPath(path);
+    if (directories.length > 0) {
+      status = await this.readSelectionStatus(repository.canonicalRepoPath, selectedPaths);
+      const currentPaths = new Set(parsePorcelainV1Paths(status));
+      if (!selectedPaths.every((path) => currentPaths.has(path))) {
+        throw new FinalizationError("FINALIZATION_SELECTED_PATHS_DRIFT");
       }
     }
 
@@ -130,9 +147,8 @@ export class FinalizationGit {
       "--",
       ...selectedPaths,
     ]);
-    const fileStates = await Promise.all(
-      selectedPaths.map((path) => selectedFileState(repository.canonicalRepoPath, path)),
-    );
+    const fileStates = [];
+    for (const path of selectedPaths) fileStates.push(await selectedFileState(repository.canonicalRepoPath, path));
     const selectedStateDigest = createHash("sha256")
       .update(canonicalJson({
         head: repository.head,
@@ -151,12 +167,32 @@ export class FinalizationGit {
     };
   }
 
+  private async readSelectionStatus(repoPath: string, paths: string[]): Promise<string> {
+    try {
+      return await this.runner.run(repoPath, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...paths]);
+    } catch (error) {
+      if (isNodeError(error, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) {
+        throw new FinalizationError("FINALIZATION_PATH_LIMIT_EXCEEDED");
+      }
+      throw error;
+    }
+  }
+
   async commitSelected(repoPath: string, input: CommitExecutionInput): Promise<CommitExecutionResult> {
     const selectedPaths = normalizeSelectedPaths(input.selectedPaths);
     const commitMessage = normalizeCommitMessage(input.commitMessage);
-    const repository = await this.inspectCommit(repoPath, selectedPaths);
-    if (repository.branch !== input.branch) throw new FinalizationError("FINALIZATION_BRANCH_DRIFT");
-    if (repository.head !== input.expectedHead) throw new FinalizationError("FINALIZATION_HEAD_DRIFT");
+    const identity = await this.inspectLocalRepository(repoPath, input.expectedCanonicalRepoPath);
+    if (identity.branch !== input.branch) throw new FinalizationError("FINALIZATION_BRANCH_DRIFT");
+    if (identity.head !== input.expectedHead) throw new FinalizationError("FINALIZATION_HEAD_DRIFT");
+    let repository: CommitInspection;
+    try {
+      repository = await this.inspectCommitSelection(identity, selectedPaths, false);
+    } catch (error) {
+      if (error instanceof FinalizationError && ["FINALIZATION_PATH_UNCHANGED", "FINALIZATION_PATH_NOT_FILE", "FINALIZATION_PATH_INVALID"].includes(error.code)) {
+        throw new FinalizationError("FINALIZATION_SELECTED_PATHS_DRIFT");
+      }
+      throw error;
+    }
     if (repository.selectedStateDigest !== input.selectedStateDigest) {
       throw new FinalizationError("FINALIZATION_SELECTED_STATE_DRIFT");
     }
@@ -172,11 +208,14 @@ export class FinalizationGit {
       "--",
       ...selectedPaths,
     ]));
-    if (untrackedPaths.length > 0) {
-      await this.runner.run(repository.canonicalRepoPath, ["add", "--", ...untrackedPaths]);
+    if (untrackedPaths.some((path) => !selectedPaths.includes(path))) {
+      throw new FinalizationError("FINALIZATION_SELECTED_PATHS_DRIFT");
     }
     try {
-      const output = await this.runner.run(repository.canonicalRepoPath, [
+      if (untrackedPaths.length > 0) {
+        await this.runner.run(repository.canonicalRepoPath, ["add", "--", ...untrackedPaths]);
+      }
+      await this.runner.run(repository.canonicalRepoPath, [
         "commit",
         "--only",
         "--no-verify",
@@ -208,6 +247,7 @@ export class FinalizationGit {
           ...(repository.head === null ? ["--root"] : []),
           "--no-commit-id",
           "--name-only",
+          "--no-renames",
           "-r",
           "-z",
           "HEAD",
@@ -221,40 +261,41 @@ export class FinalizationGit {
         commitOid,
         parentOid,
         committedPaths,
-        outputSummary: summarizeOutput(output, `commit ${commitOid.slice(0, 12)}`),
+        outputSummary: `commit ${commitOid.slice(0, 12)}`,
       };
     } catch (error) {
       const afterOid = await this.readHeadAfterFailure(repository.canonicalRepoPath);
-      if (afterOid && afterOid !== input.expectedHead) {
+      const changedHead = afterOid !== input.expectedHead ? afterOid : null;
+      if (changedHead || untrackedPaths.length > 0) {
         throw new FinalizationError(
           error instanceof FinalizationError ? error.code : "FINALIZATION_EXECUTION_FAILED",
           undefined,
           undefined,
-          afterOid,
+          changedHead,
+          untrackedPaths.length > 0,
         );
       }
       throw error;
     }
   }
 
-  async inspectPush(repoPath: string, manifestRemoteUrl: string): Promise<PushInspection> {
+  async inspectPush(repoPath: string, manifestRemoteUrl: string, expectedCanonicalRepoPath?: string): Promise<PushInspection> {
     if (!SAFE_REMOTE.test(manifestRemoteUrl)) {
       throw new FinalizationError("FINALIZATION_MANIFEST_REMOTE_INVALID");
     }
-    const repository = await this.inspectLocalRepository(repoPath);
+    const repository = await this.inspectLocalRepository(repoPath, expectedCanonicalRepoPath);
     if (repository.head === null) throw new FinalizationError("FINALIZATION_HEAD_INVALID");
     const head = repository.head;
-    const remoteUrl = (
-      await this.runner.run(repository.canonicalRepoPath, ["remote", "get-url", "origin"])
-    ).trim();
-    if (remoteUrl !== manifestRemoteUrl) throw new FinalizationError("FINALIZATION_REMOTE_MISMATCH");
-    const pushUrls = parseRemoteUrls(await this.runner.run(repository.canonicalRepoPath, [
-      "remote",
-      "get-url",
-      "--push",
-      "--all",
-      "origin",
-    ]));
+    let remoteUrl: string;
+    let pushUrls: string[];
+    try {
+      remoteUrl = (await this.runner.run(repository.canonicalRepoPath, ["remote", "get-url", "origin"])).trim();
+      if (remoteUrl !== manifestRemoteUrl) throw new FinalizationError("FINALIZATION_REMOTE_MISMATCH");
+      pushUrls = parseRemoteUrls(await this.runner.run(repository.canonicalRepoPath, ["remote", "get-url", "--push", "--all", "origin"]));
+    } catch (error) {
+      if (hasExitCode(error, 2)) throw new FinalizationError("FINALIZATION_REMOTE_MISMATCH");
+      throw error;
+    }
     if (pushUrls.length !== 1 || pushUrls[0] !== manifestRemoteUrl) {
       throw new FinalizationError("FINALIZATION_REMOTE_MISMATCH");
     }
@@ -284,25 +325,33 @@ export class FinalizationGit {
     };
   }
 
-  async pushExact(_repoPath: string, inspection: PushInspection): Promise<PushExecutionResult> {
+  async pushExact(repoPath: string, inspection: PushInspection): Promise<PushExecutionResult> {
     assertSafeBranch(inspection.branch);
     const head = requireOid(inspection.head, "FINALIZATION_PUSH_OID_INVALID");
     const expectedRef = `refs/heads/${inspection.branch}`;
     if (inspection.remote !== "origin" || inspection.remoteRef !== expectedRef) {
       throw new FinalizationError("FINALIZATION_PUSH_TARGET_INVALID");
     }
-    const current = await this.inspectPush(inspection.canonicalRepoPath, inspection.remoteUrl);
+    let current: PushInspection;
+    try {
+      current = await this.inspectPush(repoPath, inspection.remoteUrl, inspection.canonicalRepoPath);
+    } catch (error) {
+      if (error instanceof FinalizationError) {
+        if (error.code === "FINALIZATION_REMOTE_MISMATCH") throw new FinalizationError("FINALIZATION_REMOTE_DRIFT");
+        if (error.code === "FINALIZATION_HEAD_INVALID") throw new FinalizationError("FINALIZATION_HEAD_DRIFT");
+      }
+      throw error;
+    }
     if (current.canonicalRepoPath !== inspection.canonicalRepoPath) {
       throw new FinalizationError("FINALIZATION_REPOSITORY_DRIFT");
     }
-    if (current.branch !== inspection.branch || current.head !== head) {
-      throw new FinalizationError("FINALIZATION_HEAD_DRIFT");
-    }
+    if (current.branch !== inspection.branch) throw new FinalizationError("FINALIZATION_BRANCH_DRIFT");
+    if (current.head !== head) throw new FinalizationError("FINALIZATION_HEAD_DRIFT");
     if (current.remoteRef !== expectedRef || current.remoteOid !== inspection.remoteOid) {
       throw new FinalizationError("FINALIZATION_REMOTE_DRIFT");
     }
     try {
-      const output = await this.runner.run(inspection.canonicalRepoPath, [
+      await this.runner.run(inspection.canonicalRepoPath, [
         "push",
         "--no-follow-tags",
         "--recurse-submodules=no",
@@ -319,7 +368,7 @@ export class FinalizationGit {
       if (remoteAfterOid !== head) throw new FinalizationError("FINALIZATION_PUSH_POSTCONDITION_FAILED");
       return {
         remoteAfterOid,
-        outputSummary: summarizeOutput(output, `pushed ${head.slice(0, 12)} to origin/${inspection.branch}`),
+        outputSummary: `pushed ${head.slice(0, 12)}`,
       };
     } catch (error) {
       const remoteAfterOid = await this.readRemoteOidAfterFailure(
@@ -339,17 +388,28 @@ export class FinalizationGit {
     }
   }
 
-  private async inspectLocalRepository(repoPath: string): Promise<{
+  private async inspectLocalRepository(repoPath: string, expectedCanonicalRepoPath?: string): Promise<{
     canonicalRepoPath: string;
     branch: string;
     head: string | null;
   }> {
-    const canonicalRepoPath = await realpath(repoPath);
+    let canonicalRepoPath: string;
+    try {
+      canonicalRepoPath = await realpath(repoPath);
+    } catch (error) {
+      if (expectedCanonicalRepoPath && (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR"))) {
+        throw new FinalizationError("FINALIZATION_REPOSITORY_DRIFT");
+      }
+      throw error;
+    }
+    if (expectedCanonicalRepoPath && canonicalRepoPath !== expectedCanonicalRepoPath) {
+      throw new FinalizationError("FINALIZATION_REPOSITORY_DRIFT");
+    }
     const reportedTopLevel = (
       await this.runner.run(canonicalRepoPath, ["rev-parse", "--show-toplevel"])
     ).trim();
     if ((await realpath(reportedTopLevel)) !== canonicalRepoPath) {
-      throw new FinalizationError("FINALIZATION_REPOSITORY_IDENTITY_MISMATCH");
+      throw new FinalizationError(expectedCanonicalRepoPath ? "FINALIZATION_REPOSITORY_DRIFT" : "FINALIZATION_REPOSITORY_IDENTITY_MISMATCH");
     }
     let branch: string;
     try {
@@ -358,7 +418,7 @@ export class FinalizationGit {
       ).trim();
     } catch (error) {
       if (error instanceof FinalizationError) throw error;
-      throw new FinalizationError("FINALIZATION_DETACHED_HEAD");
+      throw new FinalizationError(expectedCanonicalRepoPath ? "FINALIZATION_BRANCH_DRIFT" : "FINALIZATION_DETACHED_HEAD");
     }
     assertSafeBranch(branch);
     let head: string | null;
@@ -416,61 +476,54 @@ export function normalizeSelectedPaths(
     if (typeof raw !== "string") throw new FinalizationError("FINALIZATION_PATH_INVALID");
     let path = raw.replaceAll("\\", "/").replace(/^\.\//, "");
     if (options.allowDirectorySuffix) path = path.replace(/\/$/, "");
-    if (
-      !path ||
-      path === "." ||
-      isAbsolute(path) ||
-      path.startsWith("-") ||
-      path.includes("\0") ||
-      path.split("/").some((part) => part === "" || part === "." || part === "..") ||
-      posix.normalize(path) !== path
-    ) {
-      throw new FinalizationError("FINALIZATION_PATH_INVALID", raw);
-    }
-    if (BLOCKED_PATH_PREFIXES.some((prefix) => path === prefix.slice(0, -1) || path.startsWith(prefix))) {
-      throw new FinalizationError("FINALIZATION_PATH_BLOCKED", path);
-    }
+    validateSelectedPath(path);
     return path;
   });
   const unique = [...new Set(normalized)].sort();
   if (unique.length !== normalized.length) throw new FinalizationError("FINALIZATION_PATH_DUPLICATE");
+  assertPathBudget(unique);
   return unique;
 }
 
-async function expandSelectedPaths(repoPath: string, selectedPathRequests: string[]): Promise<{
-  paths: string[];
-  directoryRequests: Set<string>;
-}> {
-  const expanded: string[] = [];
-  const directoryRequests = new Set<string>();
-  for (const path of selectedPathRequests) {
-    const absolutePath = join(repoPath, ...path.split("/"));
-    try {
-      const metadata = await lstat(absolutePath);
-      if (metadata.isDirectory()) {
-        directoryRequests.add(path);
-        await appendDirectoryFiles(repoPath, path, expanded);
-      } else {
-        expanded.push(path);
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      expanded.push(path);
-    }
+function validateSelectedPath(path: string): void {
+  const segments = path.split("/");
+  if (isAbsolute(path) || path.startsWith("-") || path.includes("\0") || path.includes("\\") ||
+      segments.some((part) => part === "" || part === "." || part === "..") || posix.normalize(path) !== path) {
+    throw new FinalizationError("FINALIZATION_PATH_INVALID");
   }
-  return { paths: normalizeSelectedPaths(expanded), directoryRequests };
+  const root = segments[0].toLowerCase();
+  if (root === "storage" || root === "build" || segments.some(isBlockedSegment)) {
+    throw new FinalizationError("FINALIZATION_PATH_BLOCKED");
+  }
 }
 
-async function appendDirectoryFiles(repoPath: string, directory: string, expanded: string[]): Promise<void> {
-  const absoluteDirectory = join(repoPath, ...directory.split("/"));
-  const entries = await readdir(absoluteDirectory, { withFileTypes: true });
-  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-    const path = `${directory}/${entry.name}`;
-    if (entry.isDirectory()) {
-      await appendDirectoryFiles(repoPath, path, expanded);
-    } else {
-      expanded.push(path);
+function isBlockedSegment(part: string): boolean {
+  const name = part.toLowerCase();
+  if (name === ".env.example" || name === ".env.sample") return false;
+  return BLOCKED_SEGMENTS.has(name) || name === ".harness_hitl_lock" || name === ".env" ||
+    name.startsWith(".env.") || name.endsWith(".pem") || name.endsWith(".key");
+}
+
+function assertPathBudget(paths: string[]): void {
+  if (paths.length > MAX_SELECTED_PATHS || paths.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 1, 0) > MAX_PATH_BYTES) {
+    throw new FinalizationError("FINALIZATION_PATH_LIMIT_EXCEEDED");
+  }
+}
+
+async function selectedPathMetadata(repoPath: string, path: string) {
+  const segments = path.split("/");
+  let current = repoPath;
+  try {
+    for (const parent of segments.slice(0, -1)) {
+      current = join(current, parent);
+      const metadata = await lstat(current);
+      if (metadata.isSymbolicLink()) throw new FinalizationError("FINALIZATION_PATH_INVALID");
+      if (!metadata.isDirectory()) return null;
     }
+    return await lstat(join(current, segments.at(-1)!));
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return null;
+    throw error;
   }
 }
 
@@ -486,7 +539,8 @@ function normalizeCommitMessage(message: string): string {
 async function selectedFileState(repoPath: string, path: string): Promise<Record<string, unknown>> {
   const absolutePath = join(repoPath, ...path.split("/"));
   try {
-    const metadata = await lstat(absolutePath);
+    const metadata = await selectedPathMetadata(repoPath, path);
+    if (!metadata) return { path, kind: "deleted" };
     if (metadata.isSymbolicLink()) {
       const target = await readlink(absolutePath);
       detectSecret(path, target);
@@ -499,14 +553,29 @@ async function selectedFileState(repoPath: string, path: string): Promise<Record
       };
     }
     if (!metadata.isFile()) throw new FinalizationError("FINALIZATION_PATH_NOT_FILE", path);
-    const content = await readFile(absolutePath);
-    detectSecret(path, content.toString("utf8"));
+    const file = await open(absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const hash = createHash("sha256");
+    try {
+      const opened = await file.stat();
+      if (!opened.isFile() || opened.ino !== metadata.ino || opened.dev !== metadata.dev) {
+        throw new FinalizationError("FINALIZATION_SELECTED_STATE_DRIFT");
+      }
+      let overlap = "";
+      for await (const chunk of file.createReadStream({ highWaterMark: FILE_CHUNK_SIZE, autoClose: false })) {
+        hash.update(chunk);
+        const window = overlap + (chunk as Buffer).toString("latin1");
+        detectSecret(path, window);
+        overlap = window.slice(-SECRET_OVERLAP);
+      }
+    } finally {
+      await file.close();
+    }
     return {
       path,
       kind: "file",
       mode: metadata.mode,
       size: metadata.size,
-      contentDigest: createHash("sha256").update(content).digest("hex"),
+      contentDigest: hash.digest("hex"),
     };
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return { path, kind: "deleted" };
@@ -571,11 +640,9 @@ function assertSafeBranch(branch: string): void {
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
-  return left.length === right.length && [...left].sort().every((value, index) => value === [...right].sort()[index]);
-}
-
-function summarizeOutput(output: string, fallback: string): string {
-  return output.split(/\r?\n/).map((line) => line.trim()).find(Boolean)?.slice(0, 160) ?? fallback;
+  const values = new Set(right);
+  const other = new Set(left);
+  return other.size === values.size && [...other].every((value) => values.has(value));
 }
 
 function isNodeError(error: unknown, code: string): boolean {

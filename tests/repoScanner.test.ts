@@ -3,10 +3,13 @@ import { createDefaultManifest } from "../src/gitboard/manifest.js";
 import { RepoScanner } from "../src/gitboard/repoScanner.js";
 import type { GitProxy } from "../src/gitboard/gitProxy.js";
 
+const head = "a".repeat(40);
+const remoteOid = "b".repeat(40);
+
 const fakeGit: GitProxy = {
   async statusPorcelain(_repoPath) {
     return [
-      "# branch.oid abcdef1234567890",
+      `# branch.oid ${head}`,
       "# branch.head main",
       "# branch.upstream origin/main",
       "# branch.ab +2 -1"
@@ -27,23 +30,14 @@ const fakeGit: GitProxy = {
 };
 
 describe("RepoScanner M1 multi-repo dashboard scan", () => {
-  test("scans all 19 manifest targets including the three Digital Home repositories", async () => {
+  test("scans every registered manifest target in order", async () => {
     const manifest = createDefaultManifest("/Users/tristanzh/agent");
     const scanner = new RepoScanner(fakeGit);
 
     const snapshots = await scanner.scanAll(manifest);
 
     expect(manifest.version).toBe(2);
-    expect(snapshots).toHaveLength(19);
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("agent08-gitboard");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("agent10-asset-library");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("agent11-fishtank-monitor");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("agent11-fishtank-extension");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("agent12-fishtank-3dtwin");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("agent13-esp-reminder");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("home-platform");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("agent14-ppt2html");
-    expect(snapshots.map((snapshot) => snapshot.id)).toContain("homeview-bj");
+    expect(snapshots.map((snapshot) => snapshot.id)).toEqual(manifest.targets.map((target) => target.id));
     expect(manifest.targets).toContainEqual(
       expect.objectContaining({
         id: "agent11-fishtank-monitor",
@@ -210,12 +204,7 @@ describe("RepoScanner M1 multi-repo dashboard scan", () => {
         return "";
       },
       listLargeFiles,
-      async remoteHasBranch() {
-        return true;
-      },
-      async commitsToPushSubjects() {
-        return [];
-      },
+      remoteBranchState: vi.fn(async () => ({ state: "exists" as const, oid: remoteOid })),
     };
     const scanner = new RepoScanner(git, { exists: async () => true });
 
@@ -259,22 +248,25 @@ describe("RepoScanner M1 multi-repo dashboard scan", () => {
       exists: true,
     });
     expect(listLargeFiles).not.toHaveBeenCalled();
+    expect(git.remoteBranchState).not.toHaveBeenCalled();
   });
 
   test("marks upstream null as missing upstream when origin branch exists", async () => {
     const git = {
       ...fakeGit,
       async statusPorcelain(_repoPath: string) {
-        return ["# branch.head main"].join("\n");
+        return [`# branch.oid ${head}`, "# branch.head main"].join("\n");
       },
-      async remoteHasBranch(_repoPath: string, branch: string) {
+      async remoteBranchState(_repoPath, branch) {
         expect(branch).toBe("main");
-        return true;
+        return { state: "exists", oid: remoteOid };
       },
-      async commitsToPushSubjects(_repoPath: string, _branch: string, _remoteHasBranch: boolean) {
-        return [];
+      async compareForPush(_repoPath, localHead, base) {
+        expect(localHead).toBe(head);
+        expect(base).toBe(remoteOid);
+        return { state: "known", ahead: 1, behind: 0, subjects: ["untracked upstream"] };
       }
-    } as unknown as GitProxy;
+    } satisfies GitProxy;
     const scanner = new RepoScanner(git);
 
     const [snapshot] = await scanner.scanAll(createDefaultManifest("/Users/tristanzh/agent"));
@@ -284,8 +276,8 @@ describe("RepoScanner M1 multi-repo dashboard scan", () => {
       remoteTrackingBranch: "origin/main",
       remoteHasBranch: true,
       upstreamState: "missing_upstream_remote_exists",
-      commitsToPushCount: 0,
-      commitsToPushSubjects: []
+      commitsToPushCount: 1,
+      commitsToPushSubjects: ["untracked upstream"]
     });
   });
 
@@ -295,14 +287,11 @@ describe("RepoScanner M1 multi-repo dashboard scan", () => {
       async statusPorcelain(_repoPath: string) {
         return ["# branch.head main", "# branch.upstream origin/main", "# branch.ab +0 -0"].join("\n");
       },
-      async remoteHasBranch(_repoPath: string, branch: string) {
+      async remoteBranchState(_repoPath, branch) {
         expect(branch).toBe("main");
-        return false;
-      },
-      async commitsToPushSubjects(_repoPath: string, _branch: string, _remoteHasBranch: boolean) {
-        return [];
+        return { state: "missing", oid: null };
       }
-    } as unknown as GitProxy;
+    } satisfies GitProxy;
     const scanner = new RepoScanner(git);
 
     const [snapshot] = await scanner.scanAll(createDefaultManifest("/Users/tristanzh/agent"));
@@ -328,13 +317,9 @@ describe("RepoScanner M1 multi-repo dashboard scan", () => {
       },
       async remoteBranchState(_repoPath: string, branch: string) {
         expect(branch).toBe("main");
-        return "unknown" as const;
-      },
-      async commitsToPushSubjects(_repoPath: string, _branch: string, remoteHasBranch: boolean) {
-        expect(remoteHasBranch).toBe(false);
-        return [];
+        return { state: "unknown", oid: null };
       }
-    } as unknown as GitProxy;
+    } satisfies GitProxy;
     const scanner = new RepoScanner(git);
 
     const [snapshot] = await scanner.scanAll(createDefaultManifest("/Users/tristanzh/agent"));
@@ -354,18 +339,14 @@ describe("RepoScanner M1 multi-repo dashboard scan", () => {
     const git = {
       ...fakeGit,
       async statusPorcelain(_repoPath: string) {
-        return ["# branch.head main"].join("\n");
+        return [`# branch.oid ${head}`, "# branch.head main"].join("\n");
       },
-      async remoteHasBranch(_repoPath: string, branch: string) {
+      async lastCommit() { return ""; },
+      async remoteBranchState(_repoPath, branch) {
         expect(branch).toBe("main");
-        return false;
-      },
-      async commitsToPushSubjects(_repoPath: string, branch: string, remoteHasBranch: boolean) {
-        expect(branch).toBe("main");
-        expect(remoteHasBranch).toBe(false);
-        return [];
+        return { state: "missing", oid: null };
       }
-    } as unknown as GitProxy;
+    } satisfies GitProxy;
     const scanner = new RepoScanner(git);
 
     const [snapshot] = await scanner.scanAll(createDefaultManifest("/Users/tristanzh/agent"));
@@ -382,20 +363,20 @@ describe("RepoScanner M1 multi-repo dashboard scan", () => {
     const git = {
       ...fakeGit,
       async statusPorcelain(_repoPath: string) {
-        return ["# branch.head main"].join("\n");
+        return [`# branch.oid ${head}`, "# branch.head main"].join("\n");
       },
-      async remoteHasBranch(_repoPath: string, _branch: string) {
-        return false;
-      },
-      async commitsToPushSubjects(_repoPath: string, _branch: string, _remoteHasBranch: boolean) {
-        return ["one", "two", "three", "four", "five", "six"];
+      async remoteBranchState() { return { state: "missing", oid: null }; },
+      async compareForPush(_repoPath, localHead, base) {
+        expect(localHead).toBe(head);
+        expect(base).toBeNull();
+        return { state: "known", ahead: 7, behind: 0, subjects: ["one", "two", "three", "four", "five", "six"] };
       }
-    } as unknown as GitProxy;
+    } satisfies GitProxy;
     const scanner = new RepoScanner(git);
 
     const [snapshot] = await scanner.scanAll(createDefaultManifest("/Users/tristanzh/agent"));
 
     expect(snapshot.commitsToPushSubjects).toEqual(["one", "two", "three", "four", "five"]);
-    expect(snapshot.commitsToPushCount).toBe(5);
+    expect(snapshot.commitsToPushCount).toBe(7);
   });
 });

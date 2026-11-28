@@ -66,6 +66,29 @@ describe("RealGitProxy integration", () => {
     await expect(new RealGitProxy().diffStat(repo)).resolves.toBe("");
   });
 
+  test("compares against exact remote objects without creating tracking references", async () => {
+    const repo = await createTempRepo("agent08-exact-remote", "main", "test: base");
+    const oid = async (revision: string) => (await execFileAsync("git", ["rev-parse", revision], { cwd: repo })).stdout.trim();
+    const base = await oid("HEAD");
+    await execGit(repo, ["branch", "snapshot", base]);
+    await execGit(repo, ["remote", "add", "origin", repo]);
+    for (let index = 1; index <= 7; index += 1) {
+      await execGit(repo, ["commit", "--allow-empty", "-m", `test: change ${index}`]);
+    }
+    const head = await oid("HEAD");
+    const proxy = new RealGitProxy();
+
+    await expect(proxy.remoteBranchState(repo, "snapshot", repo)).resolves.toEqual({ state: "exists", oid: base });
+    await expect(proxy.remoteBranchState(repo, "nonexistent", repo)).resolves.toEqual({ state: "missing", oid: null });
+    await expect(proxy.remoteBranchState(repo, "snapshot", `${repo}-mismatch`)).resolves.toEqual({ state: "unknown", oid: null });
+    await expect(proxy.compareForPush(repo, head, base)).resolves.toEqual({
+      state: "known", ahead: 7, behind: 0, subjects: [7, 6, 5, 4, 3].map((index) => `test: change ${index}`),
+    });
+    await expect(proxy.compareForPush(repo, base, head)).resolves.toEqual({ state: "known", ahead: 0, behind: 7, subjects: [] });
+    await expect(proxy.compareForPush(repo, head, "a".repeat(40))).resolves.toEqual({ state: "missing_remote_object" });
+    await expect(oid("refs/remotes/origin/snapshot")).rejects.toThrow();
+  });
+
   test("scans an initialized repo with no commits so first commit can be prepared", async () => {
     const repo = await createEmptyTempRepo("agent10-empty");
     await writeFile(join(repo, "README.md"), "# agent10-empty\n");

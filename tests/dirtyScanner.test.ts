@@ -106,7 +106,7 @@ describe("RepoScanner M2 dirty data scan", () => {
       async statusPorcelain(_repoPath) {
         return [
           "# branch.head main",
-          "2 R. N... 100644 100644 100644 a b R100 workflows/old name.ts\tworkflows/new name.ts"
+          "2 R. N... 100644 100644 100644 a b R100 workflows/new name.ts\tworkflows/old name.ts"
         ].join("\n");
       },
       async lastCommit(_repoPath) {
@@ -126,6 +126,7 @@ describe("RepoScanner M2 dirty data scan", () => {
     const [snapshot] = await new RepoScanner(renameGit).scanAll(manifest);
 
     expect(snapshot.dirty.renamed).toEqual(["workflows/new name.ts"]);
+    expect(snapshot.dirty.deleted).toEqual(["workflows/old name.ts"]);
   });
 
   test("reports porcelain v2 unmerged rows as conflicted dirty files", async () => {
@@ -155,6 +156,26 @@ describe("RepoScanner M2 dirty data scan", () => {
     expect(snapshot.dirty.unmerged).toEqual([
       "workflows/foreign-jv-china-watch/data/latest_card_payload.json"
     ]);
+  });
+
+  test("consumes the rename source in NUL output and surfaces type changes", async () => {
+    const git: GitProxy = {
+      ...fakeGit,
+      async statusPorcelain() {
+        return [
+          "# branch.head main",
+          "2 R. N... 100644 100644 100644 a b R100 new name.ts",
+          "? old name.ts",
+          "1 .T N... 100644 100644 120000 a b link.ts",
+          "? actually untracked.ts",
+          "",
+        ].join("\0");
+      },
+    };
+    const [snapshot] = await new RepoScanner(git).scanAll(manifest);
+    expect(snapshot.dirty).toMatchObject({
+      renamed: ["new name.ts"], deleted: ["? old name.ts"], modified: ["link.ts"], untracked: ["actually untracked.ts"],
+    });
   });
 
   test("keeps an existing repository unverified when git cannot acquire an index lock", async () => {

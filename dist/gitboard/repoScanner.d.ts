@@ -9,5 +9,4 @@ export declare class RepoScanner {
     constructor(git: GitProxy, pathProbe?: RepoPathProbe);
     scanAll(manifest: RepoManifest): Promise<RepoSnapshot[]>;
     private scanOne;
-    private remoteBranchState;
 }
